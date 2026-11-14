@@ -4,6 +4,44 @@ import { getLatestSealedPrices } from "@/lib/sealed";
 import { CONDITION_MULTIPLIERS, type Condition } from "@/lib/condition";
 import type { PricePoint } from "@/lib/cards";
 
+// Money arrives from Prisma as Decimal so nothing rounds in transit; every
+// figure below is arithmetic, so each one is converted once at the boundary.
+type Decimalish = { toString(): string };
+
+function toNumber(value: Decimalish | null | undefined): number | null {
+  return value == null ? null : parseFloat(value.toString());
+}
+
+function toNumberOrZero(value: Decimalish | null | undefined): number {
+  return toNumber(value) ?? 0;
+}
+
+// Every date this module hands to the UI is a plain YYYY-MM-DD day, never a
+// timestamp: the transactions and dashboard views group by day, and a day is
+// also what sorts correctly as a string.
+function dayKey(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+// A row points at either a card or a sealed product. Both foreign keys are
+// onDelete: SetNull, so a deleted catalog entry leaves the row's own
+// itemName intact while the relation goes null -- the id and image fall away
+// together rather than pointing at something that no longer exists.
+type ItemRelations = {
+  cardId: string | null;
+  sealedProductId: string | null;
+  card: { imageUrl: string | null } | null;
+  sealedProduct: { imageUrl: string | null } | null;
+};
+
+function itemIdentity(row: ItemRelations): Pick<TransactionListItem, "itemType" | "itemId" | "imageUrl"> {
+  return {
+    itemType: row.cardId ? "card" : "sealed",
+    itemId: row.cardId ?? row.sealedProductId ?? null,
+    imageUrl: row.card?.imageUrl ?? row.sealedProduct?.imageUrl ?? null,
+  };
+}
+
 export type PnlSummary = {
   realizedProfit: number;
   unrealizedProfit: number;
@@ -15,51 +53,65 @@ export type PnlSummary = {
   realizedRoiPct: number;
 };
 
+// Realized figures come from sales that carry a profit; unrealized ones are
+// marked to today's price on what is still held.
+//
+// Note the split in where the sums happen. Profit, fees and shipping are
+// totalled by Postgres as exact decimals and converted once. Revenue and COGS
+// cannot be: both need salePricePerUnit x quantity per row, which _sum has no
+// way to express, so those rows are pulled and reduced here. Moving either
+// side to the other would change the last decimal place of the result.
 export async function getPnlSummary(userId: string): Promise<PnlSummary> {
-  const [items, realizedAgg] = await Promise.all([
+  const realizedWhere = { userId, profit: { not: null } };
+
+  const [items, realizedAgg, soldRows] = await Promise.all([
     prisma.collectionItem.findMany({
       where: { userId },
       select: { cardId: true, sealedProductId: true, condition: true, quantity: true, costPerUnit: true },
     }),
     prisma.transaction.aggregate({
-      where: { userId, profit: { not: null } },
+      where: realizedWhere,
       _sum: { profit: true, feesTotal: true, shippingCost: true },
+    }),
+    prisma.transaction.findMany({
+      where: realizedWhere,
+      select: { quantity: true, costPerUnit: true, salePricePerUnit: true },
     }),
   ]);
 
-  // Revenue/COGS need per-row quantity math (salePricePerUnit * quantity),
-  // which _sum can't express -- pull the rows once and reduce in JS.
-  const soldRows = await prisma.transaction.findMany({
-    where: { userId, profit: { not: null } },
-    select: { quantity: true, costPerUnit: true, salePricePerUnit: true },
-  });
   let realizedRevenue = 0;
   let realizedCogs = 0;
   for (const row of soldRows) {
-    realizedRevenue += parseFloat(row.salePricePerUnit.toString()) * row.quantity;
+    realizedRevenue += toNumberOrZero(row.salePricePerUnit) * row.quantity;
+    // A sale with no recorded cost contributes revenue but no COGS, which is
+    // what makes realizedRoiPct understate rather than divide by nothing.
     if (row.costPerUnit != null) {
-      realizedCogs += parseFloat(row.costPerUnit.toString()) * row.quantity;
+      realizedCogs += toNumberOrZero(row.costPerUnit) * row.quantity;
     }
   }
 
-  const cardIds = items.filter((i) => i.cardId).map((i) => i.cardId!);
-  const sealedIds = items.filter((i) => i.sealedProductId).map((i) => i.sealedProductId!);
   const [cardPrices, sealedPrices] = await Promise.all([
-    getLatestPrices(cardIds),
-    getLatestSealedPrices(sealedIds),
+    getLatestPrices(items.flatMap((i) => (i.cardId ? [i.cardId] : []))),
+    getLatestSealedPrices(items.flatMap((i) => (i.sealedProductId ? [i.sealedProductId] : []))),
   ]);
 
   let unrealizedProfit = 0;
   let itemsWithUnknownCost = 0;
   for (const item of items) {
+    // Counted and skipped, not treated as free: a holding whose cost was
+    // never recorded has no gain to report, and the count is what the
+    // dashboard uses to say so out loud.
     if (item.costPerUnit == null) {
       itemsWithUnknownCost += 1;
       continue;
     }
-    const cost = parseFloat(item.costPerUnit.toString());
+    const cost = toNumberOrZero(item.costPerUnit);
+
     if (item.cardId) {
       const priceInfo = cardPrices.get(item.cardId);
       if (!priceInfo) continue;
+      // A card's market price is quoted near-mint; anything else is worth a
+      // fraction of it.
       const multiplier = CONDITION_MULTIPLIERS[(item.condition as Condition) ?? "NM"] ?? 1;
       unrealizedProfit += (priceInfo.price * multiplier - cost) * item.quantity;
     } else if (item.sealedProductId) {
@@ -69,10 +121,8 @@ export async function getPnlSummary(userId: string): Promise<PnlSummary> {
     }
   }
 
-  const realizedProfit = realizedAgg._sum.profit ? parseFloat(realizedAgg._sum.profit.toString()) : 0;
-  const realizedFees =
-    (realizedAgg._sum.feesTotal ? parseFloat(realizedAgg._sum.feesTotal.toString()) : 0) +
-    (realizedAgg._sum.shippingCost ? parseFloat(realizedAgg._sum.shippingCost.toString()) : 0);
+  const realizedProfit = toNumberOrZero(realizedAgg._sum.profit);
+  const realizedFees = toNumberOrZero(realizedAgg._sum.feesTotal) + toNumberOrZero(realizedAgg._sum.shippingCost);
 
   return {
     realizedProfit,
@@ -86,6 +136,8 @@ export async function getPnlSummary(userId: string): Promise<PnlSummary> {
   };
 }
 
+// Cumulative realized profit, one point per day that had a sale. Same shape
+// as a card's price history so the dashboard can draw it with the same chart.
 export async function getRealizedProfitHistory(userId: string): Promise<PricePoint[]> {
   const rows = await prisma.transaction.findMany({
     where: { userId, profit: { not: null } },
@@ -93,19 +145,19 @@ export async function getRealizedProfitHistory(userId: string): Promise<PricePoi
     orderBy: { soldAt: "asc" },
   });
 
-  const byDate = new Map<string, number>();
+  const profitByDay = new Map<string, number>();
   for (const row of rows) {
-    const dateKey = row.soldAt.toISOString().slice(0, 10);
-    const profit = parseFloat(row.profit!.toString());
-    byDate.set(dateKey, (byDate.get(dateKey) ?? 0) + profit);
+    const day = dayKey(row.soldAt);
+    profitByDay.set(day, (profitByDay.get(day) ?? 0) + toNumberOrZero(row.profit));
   }
 
-  const sortedDates = Array.from(byDate.keys()).sort();
   let running = 0;
-  return sortedDates.map((date) => {
-    running += byDate.get(date)!;
-    return { date, price: running };
-  });
+  return Array.from(profitByDay.keys())
+    .sort()
+    .map((date) => {
+      running += profitByDay.get(date)!;
+      return { date, price: running };
+    });
 }
 
 export type TransactionListItem = {
@@ -125,6 +177,47 @@ export type TransactionListItem = {
   imageUrl: string | null;
 };
 
+type TransactionRow = ItemRelations & {
+  id: string;
+  itemName: string;
+  condition: string | null;
+  quantity: number;
+  costPerUnit: Decimalish | null;
+  salePricePerUnit: Decimalish;
+  feesTotal: Decimalish | null;
+  shippingCost: Decimalish | null;
+  profit: Decimalish | null;
+  soldAt: Date;
+  marketplace: string | null;
+};
+
+function toTransactionListItem(row: TransactionRow): TransactionListItem {
+  return {
+    id: row.id,
+    itemName: row.itemName,
+    condition: row.condition,
+    quantity: row.quantity,
+    costPerUnit: toNumber(row.costPerUnit),
+    salePricePerUnit: toNumberOrZero(row.salePricePerUnit),
+    feesTotal: toNumber(row.feesTotal),
+    shippingCost: toNumber(row.shippingCost),
+    profit: toNumber(row.profit),
+    soldAt: dayKey(row.soldAt),
+    marketplace: row.marketplace,
+    ...itemIdentity(row),
+  };
+}
+
+const itemImages = {
+  card: { select: { imageUrl: true } },
+  sealedProduct: { select: { imageUrl: true } },
+} as const;
+
+const itemNamesAndImages = {
+  card: { select: { name: true, imageUrl: true } },
+  sealedProduct: { select: { name: true, imageUrl: true } },
+} as const;
+
 export async function getTransactionHistory(
   userId: string,
   limit?: number,
@@ -135,31 +228,10 @@ export async function getTransactionHistory(
     orderBy: { soldAt: "desc" },
     take: limit,
     skip,
-    include: {
-      card: { select: { imageUrl: true } },
-      sealedProduct: { select: { imageUrl: true } },
-    },
+    include: itemImages,
   });
 
-  return rows.map((row) => ({
-    id: row.id,
-    itemName: row.itemName,
-    condition: row.condition,
-    quantity: row.quantity,
-    costPerUnit: row.costPerUnit != null ? parseFloat(row.costPerUnit.toString()) : null,
-    salePricePerUnit: parseFloat(row.salePricePerUnit.toString()),
-    feesTotal: row.feesTotal != null ? parseFloat(row.feesTotal.toString()) : null,
-    shippingCost: row.shippingCost != null ? parseFloat(row.shippingCost.toString()) : null,
-    profit: row.profit != null ? parseFloat(row.profit.toString()) : null,
-    soldAt: row.soldAt.toISOString().slice(0, 10),
-    marketplace: row.marketplace,
-    // The card/sealed FKs are onDelete: SetNull, so a deleted item leaves
-    // itemName populated but both relations null -- itemId/imageUrl fall
-    // back to null rather than pointing at a row that no longer exists.
-    itemType: row.cardId ? "card" : "sealed",
-    itemId: row.cardId ?? row.sealedProductId ?? null,
-    imageUrl: row.card?.imageUrl ?? row.sealedProduct?.imageUrl ?? null,
-  }));
+  return rows.map(toTransactionListItem);
 }
 
 export async function getTransactionCount(userId: string): Promise<number> {
@@ -179,88 +251,68 @@ export type PurchaseListItem = {
   imageUrl: string | null;
 };
 
-// The "buying" side of the transaction history -- current holdings, one row
-// per position (not per individual buy event; see getPositionLedger for the
-// per-event PurchaseLot view used by the portfolio table's drill-down).
+type NamedItemRelations = {
+  cardId: string | null;
+  sealedProductId: string | null;
+  card: { name: string; imageUrl: string | null } | null;
+  sealedProduct: { name: string; imageUrl: string | null } | null;
+};
+
+type PurchaseRow = NamedItemRelations & {
+  id: string;
+  condition: string | null;
+  quantity: number;
+  costPerUnit: Decimalish | null;
+  marketplace: string | null;
+};
+
+// Shared by the two purchase views, which differ only in which date column
+// they are built from: a CollectionItem is dated by when the position opened,
+// a PurchaseLot by when that particular buy happened.
+function toPurchaseListItem(row: PurchaseRow, purchasedAt: Date): PurchaseListItem {
+  return {
+    id: row.id,
+    itemName: row.card?.name ?? row.sealedProduct?.name ?? "Unknown item",
+    condition: row.condition,
+    quantity: row.quantity,
+    costPerUnit: toNumber(row.costPerUnit),
+    purchasedAt: dayKey(purchasedAt),
+    marketplace: row.marketplace,
+    ...itemIdentity(row),
+  };
+}
+
+// One row per position currently held -- the dashboard's "recently added"
+// glance. Its marketplace is the most recent lot's, since a merged position
+// can be built from buys made in different places.
 export async function getPurchaseHistory(userId: string, limit?: number, skip?: number): Promise<PurchaseListItem[]> {
   const rows = await prisma.collectionItem.findMany({
     where: { userId },
     orderBy: { createdAt: "desc" },
     take: limit,
     skip,
-    include: {
-      card: { select: { name: true, imageUrl: true } },
-      sealedProduct: { select: { name: true, imageUrl: true } },
-    },
+    include: itemNamesAndImages,
   });
 
-  return rows.map((row) => ({
-    id: row.id,
-    itemName: row.card?.name ?? row.sealedProduct?.name ?? "Unknown item",
-    condition: row.condition,
-    quantity: row.quantity,
-    costPerUnit: row.costPerUnit != null ? parseFloat(row.costPerUnit.toString()) : null,
-    purchasedAt: row.createdAt.toISOString().slice(0, 10),
-    // CollectionItem's marketplace is the most recent PurchaseLot's (kept in
-    // sync by recomputePosition) -- a merged position can be built from lots
-    // bought in different places, so this is "most recently bought from,"
-    // not a guaranteed single source. See getAllPurchaseLots/
-    // getPositionLedger for the full per-event PurchaseLot marketplace.
-    marketplace: row.marketplace,
-    itemType: row.cardId ? "card" : "sealed",
-    itemId: row.cardId ?? row.sealedProductId ?? null,
-    imageUrl: row.card?.imageUrl ?? row.sealedProduct?.imageUrl ?? null,
-  }));
+  return rows.map((row) => toPurchaseListItem(row, row.createdAt));
 }
 
 export async function getPurchaseCount(userId: string): Promise<number> {
   return prisma.collectionItem.count({ where: { userId } });
 }
 
-type PurchaseLotRow = {
-  id: string;
-  cardId: string | null;
-  sealedProductId: string | null;
-  condition: string | null;
-  quantity: number;
-  costPerUnit: { toString(): string } | null;
-  purchasedAt: Date;
-  marketplace: string | null;
-  card: { name: string; imageUrl: string | null } | null;
-  sealedProduct: { name: string; imageUrl: string | null } | null;
-};
-
-function mapPurchaseLotRow(row: PurchaseLotRow): PurchaseListItem {
-  return {
-    id: row.id,
-    itemName: row.card?.name ?? row.sealedProduct?.name ?? "Unknown item",
-    condition: row.condition,
-    quantity: row.quantity,
-    costPerUnit: row.costPerUnit != null ? parseFloat(row.costPerUnit.toString()) : null,
-    purchasedAt: row.purchasedAt.toISOString().slice(0, 10),
-    marketplace: row.marketplace,
-    itemType: row.cardId ? "card" : "sealed",
-    itemId: row.cardId ?? row.sealedProductId ?? null,
-    imageUrl: row.card?.imageUrl ?? row.sealedProduct?.imageUrl ?? null,
-  };
-}
-
-// The individual buy-event ledger (every PurchaseLot row, never merged) --
-// what /transactions shows and lets the user edit, as opposed to
-// getPurchaseHistory's one-row-per-current-position view used for the
-// dashboard's quick "recently added" glance.
+// One row per buy event, never merged -- what /transactions lists and lets
+// the user edit, as opposed to getPurchaseHistory's per-position view.
 export async function getAllPurchaseLots(userId: string, limit?: number, skip?: number): Promise<PurchaseListItem[]> {
   const rows = await prisma.purchaseLot.findMany({
     where: { userId },
     orderBy: { purchasedAt: "desc" },
     take: limit,
     skip,
-    include: {
-      card: { select: { name: true, imageUrl: true } },
-      sealedProduct: { select: { name: true, imageUrl: true } },
-    },
+    include: itemNamesAndImages,
   });
-  return rows.map(mapPurchaseLotRow);
+
+  return rows.map((row) => toPurchaseListItem(row, row.purchasedAt));
 }
 
 export async function getPurchaseLotCount(userId: string): Promise<number> {
@@ -282,10 +334,6 @@ export type ClosedPosition = {
   lastSoldAt: string;
 };
 
-function closedPositionKey(cardId: string | null, sealedProductId: string | null, condition: string | null): string {
-  return `${cardId ?? `s:${sealedProductId}`}|${condition ?? ""}`;
-}
-
 type ClosedPositionAgg = {
   cardId: string | null;
   sealedProductId: string | null;
@@ -303,14 +351,19 @@ type ClosedPositionAgg = {
   lastSoldAt: string;
 };
 
-// Positions that were fully bought and fully sold back out -- these have no
-// CollectionItem (recomputePosition deletes it once remaining hits 0), so
-// they're rebuilt here straight from the PurchaseLot/Transaction ledger
-// rather than read off CollectionItem like every other portfolio view.
-// Reopening the same (cardId|sealedProductId, condition) with a new buy
-// folds its old purchases/sales back into that position's blended history,
-// same as recomputePosition does, so a currently-open position never shows
-// up here even if it was closed out at some point in the past.
+function closedPositionKey(cardId: string | null, sealedProductId: string | null, condition: string | null): string {
+  const item = cardId ?? "s:" + sealedProductId;
+  return item + "|" + (condition ?? "");
+}
+
+// Positions bought and then sold all the way back out. They have no
+// CollectionItem left -- recomputePosition deletes it the moment the
+// remaining quantity hits zero -- so they are rebuilt here from the
+// PurchaseLot and Transaction ledger instead of read off a stored row.
+//
+// Buying the same key again reopens the position, folding its old history
+// back in, so anything currently held is excluded even if it was closed out
+// at some point in the past.
 export async function getClosedPositions(userId: string): Promise<ClosedPosition[]> {
   const [lots, sales] = await Promise.all([
     prisma.purchaseLot.findMany({
@@ -335,19 +388,22 @@ export async function getClosedPositions(userId: string): Promise<ClosedPosition
     }),
   ]);
 
-  const map = new Map<string, ClosedPositionAgg>();
+  const byPosition = new Map<string, ClosedPositionAgg>();
 
-  function getAgg(cardId: string | null, sealedProductId: string | null, condition: string | null, itemName: string, imageUrl: string | null): ClosedPositionAgg {
+  function aggFor(cardId: string | null, sealedProductId: string | null, condition: string | null): ClosedPositionAgg {
     const k = closedPositionKey(cardId, sealedProductId, condition);
-    let agg = map.get(k);
+    let agg = byPosition.get(k);
     if (!agg) {
       agg = {
         cardId,
         sealedProductId,
         condition,
-        itemName,
+        // PurchaseLot carries no name or image, so identity stays blank until
+        // a sale row supplies it below. A key seen only in lots is still open
+        // by definition and gets filtered out before any of this is read.
+        itemName: "",
         setName: null,
-        imageUrl,
+        imageUrl: null,
         boughtQty: 0,
         costSum: 0,
         costKnownQty: 0,
@@ -357,55 +413,56 @@ export async function getClosedPositions(userId: string): Promise<ClosedPosition
         shippingSum: 0,
         lastSoldAt: "",
       };
-      map.set(k, agg);
+      byPosition.set(k, agg);
     }
     return agg;
   }
 
   for (const lot of lots) {
-    // itemName/imageUrl/setName get filled in from the sale rows below
-    // (PurchaseLot has no itemName column) -- placeholder here in case a key
-    // only ever appears in lots, which can't happen for a closed position
-    // anyway.
-    const agg = getAgg(lot.cardId, lot.sealedProductId, lot.condition, "", null);
+    const agg = aggFor(lot.cardId, lot.sealedProductId, lot.condition);
     agg.boughtQty += lot.quantity;
+    // Quantity whose cost is unknown is excluded from both sides of the
+    // average rather than counted as zero.
     if (lot.costPerUnit != null) {
-      agg.costSum += parseFloat(lot.costPerUnit.toString()) * lot.quantity;
+      agg.costSum += toNumberOrZero(lot.costPerUnit) * lot.quantity;
       agg.costKnownQty += lot.quantity;
     }
   }
 
-  for (const t of sales) {
-    const imageUrl = t.card?.imageUrl ?? t.sealedProduct?.imageUrl ?? null;
-    const setName = t.card?.set?.name ?? t.sealedProduct?.set?.name ?? null;
-    const agg = getAgg(t.cardId, t.sealedProductId, t.condition, t.itemName, imageUrl);
-    agg.itemName = t.itemName;
-    agg.setName = setName;
+  for (const sale of sales) {
+    const agg = aggFor(sale.cardId, sale.sealedProductId, sale.condition);
+    const imageUrl = sale.card?.imageUrl ?? sale.sealedProduct?.imageUrl ?? null;
+
+    agg.itemName = sale.itemName;
+    agg.setName = sale.card?.set?.name ?? sale.sealedProduct?.set?.name ?? null;
     if (imageUrl) agg.imageUrl = imageUrl;
-    agg.soldQty += t.quantity;
-    agg.saleSum += parseFloat(t.salePricePerUnit.toString()) * t.quantity;
-    if (t.feesTotal != null) agg.feesSum += parseFloat(t.feesTotal.toString());
-    if (t.shippingCost != null) agg.shippingSum += parseFloat(t.shippingCost.toString());
-    const soldAtKey = t.soldAt.toISOString().slice(0, 10);
-    if (soldAtKey > agg.lastSoldAt) agg.lastSoldAt = soldAtKey;
+
+    agg.soldQty += sale.quantity;
+    agg.saleSum += toNumberOrZero(sale.salePricePerUnit) * sale.quantity;
+    // Fees and shipping are per sale, not per unit.
+    agg.feesSum += toNumberOrZero(sale.feesTotal);
+    agg.shippingSum += toNumberOrZero(sale.shippingCost);
+
+    const day = dayKey(sale.soldAt);
+    if (day > agg.lastSoldAt) agg.lastSoldAt = day;
   }
 
   const closed: ClosedPosition[] = [];
-  for (const agg of map.values()) {
+  for (const agg of byPosition.values()) {
     if (agg.soldQty === 0) continue;
-    const remaining = agg.boughtQty - agg.soldQty;
-    if (remaining !== 0) continue;
+    if (agg.boughtQty - agg.soldQty !== 0) continue;
+
     const avgCostPerUnit = agg.costKnownQty > 0 ? agg.costSum / agg.costKnownQty : null;
-    // Recomputed from the position's *current* blended cost basis rather than
-    // trusting each Transaction's stored `profit` -- that field is frozen at
-    // whatever cost basis was known the moment the sale happened, and a
-    // PurchaseLot added afterward (e.g. backfilling a pre-tracker buy) folds
-    // into the position's cost via recomputePosition without ever touching
-    // past Transaction rows, leaving a real, known cost basis paired with a
-    // stale null profit. This mirrors getPnlSummary's unrealizedProfit, which
-    // likewise always derives from current cost rather than a stored figure.
+
+    // Derived from the position's current blended cost, not from each
+    // Transaction's stored profit. That column is frozen at whatever basis
+    // was known when the sale happened, and a lot added later -- backfilling
+    // a purchase made before any of this was tracked -- folds into the
+    // position's cost without rewriting history, which would otherwise leave
+    // a real cost basis sitting next to a stale null profit.
     const totalProfit =
       avgCostPerUnit != null ? agg.saleSum - avgCostPerUnit * agg.soldQty - agg.feesSum - agg.shippingSum : null;
+
     closed.push({
       cardId: agg.cardId,
       sealedProductId: agg.sealedProductId,
@@ -434,27 +491,25 @@ export type TradeListItem = {
   givenItems: TradeMovement[];
   receivedItems: TradeMovement[];
   // The friend's name for a LIVE trade, the freeform note for a MANUAL one,
-  // or null if neither was recorded.
+  // or null when neither was recorded.
   counterpartyLabel: string | null;
   tradedAt: string;
 };
 
-// The "trading" side of the transactions page -- no price/profit columns
-// anywhere, unlike getTransactionHistory/getAllPurchaseLots, since a trade
-// is never shown as a sale (see the plain-language rule in
-// app/actions/trades.ts). Trade stores one row per item *movement*
-// (direction GIVEN or RECEIVED), all rows from one logical trade event
-// sharing a groupId -- fetch everything for this user (same "fetch-all,
-// paginate in JS" convention already used for buys/sells/merged on the
-// Transactions page) and regroup into one visual event per groupId.
-// `limit`/`skip`, if passed, apply to the grouped events, not raw rows.
+// The trading side of the transactions page. No price or profit column
+// appears anywhere here: a trade is an exchange of items, not a sale, and is
+// deliberately never presented as one.
+//
+// Trade stores one row per item movement, with every row from a single trade
+// event sharing a groupId. Rows are fetched whole and regrouped into events
+// in memory -- the same fetch-all-then-paginate approach the buys, sells and
+// merged views already use -- so limit and skip apply to events, not rows.
 export async function getTradeHistory(userId: string, limit?: number, skip?: number): Promise<TradeListItem[]> {
   const rows = await prisma.trade.findMany({
     where: { userId },
     orderBy: { tradedAt: "desc" },
     include: {
-      card: { select: { imageUrl: true } },
-      sealedProduct: { select: { imageUrl: true } },
+      ...itemImages,
       counterpartyUser: { select: { name: true, email: true } },
     },
   });
@@ -468,11 +523,14 @@ export async function getTradeHistory(userId: string, limit?: number, skip?: num
         source: row.source,
         givenItems: [],
         receivedItems: [],
-        counterpartyLabel: row.counterpartyUser ? row.counterpartyUser.name ?? row.counterpartyUser.email : row.counterpartyNote,
-        tradedAt: row.tradedAt.toISOString().slice(0, 10),
+        counterpartyLabel: row.counterpartyUser
+          ? row.counterpartyUser.name ?? row.counterpartyUser.email
+          : row.counterpartyNote,
+        tradedAt: dayKey(row.tradedAt),
       };
       events.set(row.groupId, event);
     }
+
     const movement: TradeMovement = {
       itemName: row.itemName,
       quantity: row.quantity,
@@ -481,8 +539,15 @@ export async function getTradeHistory(userId: string, limit?: number, skip?: num
     (row.direction === "GIVEN" ? event.givenItems : event.receivedItems).push(movement);
   }
 
-  const sorted = Array.from(events.values()).sort((a, b) => (a.tradedAt < b.tradedAt ? 1 : a.tradedAt > b.tradedAt ? -1 : 0));
-  return skip != null || limit != null ? sorted.slice(skip ?? 0, limit != null ? (skip ?? 0) + limit : undefined) : sorted;
+  // tradedAt is day-precision, so same-day events tie. Sort is stable, which
+  // leaves those ties in the order the rows arrived -- newest first.
+  const sorted = Array.from(events.values()).sort((a, b) =>
+    a.tradedAt < b.tradedAt ? 1 : a.tradedAt > b.tradedAt ? -1 : 0
+  );
+
+  if (skip == null && limit == null) return sorted;
+  const from = skip ?? 0;
+  return sorted.slice(from, limit != null ? from + limit : undefined);
 }
 
 export async function getTradeCount(userId: string): Promise<number> {
@@ -495,12 +560,12 @@ export type PositionLedger = {
   sales: TransactionListItem[];
 };
 
-// Drill-down for a single position (one CollectionItem's card/sealedProduct +
-// condition key): every PurchaseLot that built it up, plus every Transaction
-// that has ever sold out of it. Matches by the position's *current* condition
-// string -- if a position's condition is edited later, older lots/sales
-// recorded under the old value won't show up anymore (same key convention
-// CollectionItem's own unique constraint already relies on).
+// Everything behind a single position: every lot that built it up and every
+// sale that drew it back down.
+//
+// Matched on the position's current condition, which means editing a
+// position's condition hides lots and sales recorded under the old value --
+// the same key convention CollectionItem's own unique constraint relies on.
 export async function getPositionLedger(
   userId: string,
   key: { cardId: string | null; sealedProductId: string | null; condition: string | null }
@@ -513,39 +578,17 @@ export async function getPositionLedger(
     prisma.purchaseLot.findMany({
       where,
       orderBy: { purchasedAt: "desc" },
-      include: {
-        card: { select: { name: true, imageUrl: true } },
-        sealedProduct: { select: { name: true, imageUrl: true } },
-      },
+      include: itemNamesAndImages,
     }),
     prisma.transaction.findMany({
       where,
       orderBy: { soldAt: "desc" },
-      include: {
-        card: { select: { imageUrl: true } },
-        sealedProduct: { select: { imageUrl: true } },
-      },
+      include: itemImages,
     }),
   ]);
 
-  const purchases: PurchaseListItem[] = lotRows.map(mapPurchaseLotRow);
-
-  const sales: TransactionListItem[] = saleRows.map((row) => ({
-    id: row.id,
-    itemName: row.itemName,
-    condition: row.condition,
-    quantity: row.quantity,
-    costPerUnit: row.costPerUnit != null ? parseFloat(row.costPerUnit.toString()) : null,
-    salePricePerUnit: parseFloat(row.salePricePerUnit.toString()),
-    feesTotal: row.feesTotal != null ? parseFloat(row.feesTotal.toString()) : null,
-    shippingCost: row.shippingCost != null ? parseFloat(row.shippingCost.toString()) : null,
-    profit: row.profit != null ? parseFloat(row.profit.toString()) : null,
-    soldAt: row.soldAt.toISOString().slice(0, 10),
-    marketplace: row.marketplace,
-    itemType: row.cardId ? "card" : "sealed",
-    itemId: row.cardId ?? row.sealedProductId ?? null,
-    imageUrl: row.card?.imageUrl ?? row.sealedProduct?.imageUrl ?? null,
-  }));
-
-  return { purchases, sales };
+  return {
+    purchases: lotRows.map((row) => toPurchaseListItem(row, row.purchasedAt)),
+    sales: saleRows.map(toTransactionListItem),
+  };
 }
