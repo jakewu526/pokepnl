@@ -44,6 +44,24 @@ foreach ($target in $targets) {
     }
 }
 
+# Data freshness: the daily price sync writes this marker only on a fully
+# successful run. If it goes stale, prices silently stop updating (this went
+# unnoticed for ~2 months in Sept-Nov 2026), so alert, at most once per day.
+$marker = Join-Path $logDir "last-sync-success.txt"
+$staleFlag = Join-Path $logDir "stale-sync-alerted.txt"
+$staleHours = 36
+$lastOk = $null
+if (Test-Path $marker) { try { $lastOk = [datetime](Get-Content $marker -Raw).Trim() } catch { } }
+if ($null -eq $lastOk -or ((Get-Date) - $lastOk).TotalHours -gt $staleHours) {
+    $since = if ($lastOk) { $lastOk.ToString("yyyy-MM-dd HH:mm") } else { "never recorded" }
+    Log "WARN price sync is stale (last success: $since)"
+    $alertedToday = (Test-Path $staleFlag) -and ((Get-Item $staleFlag).LastWriteTime.Date -eq (Get-Date).Date)
+    if (-not $alertedToday) {
+        Notify "Pokemon prices are stale" "Last successful price sync: $since"
+        Get-Date -Format o | Out-File -FilePath $staleFlag -Encoding utf8
+    }
+}
+
 if ($failures.Count -gt 0) {
     $msg = "Prod unreachable: $($failures -join ', ')"
     Log "!!! $msg"
